@@ -142,14 +142,30 @@ func TestBindTextLimitRecovery(t *testing.T) {
 }
 
 func BenchmarkBindPositional(b *testing.B) {
-	benchmarkBind(b, false)
+	benchmarkBind(b, func(i int) driver.Value {
+		if i%4 == 1 {
+			return "symbol\x00name"
+		}
+		return int64(i)
+	})
 }
 
 func BenchmarkBindBatchTime(b *testing.B) {
-	benchmarkBind(b, true)
+	now := time.Unix(1700000000, 123456789).UTC()
+	benchmarkBind(b, func(int) driver.Value { return now })
 }
 
-func benchmarkBind(b *testing.B, timestamps bool) {
+func BenchmarkBindDistinctTimes(b *testing.B) {
+	now := time.Unix(1700000000, 123456789).UTC()
+	benchmarkBind(b, func(i int) driver.Value { return now.Add(time.Duration(i)) })
+}
+
+func BenchmarkBindMixed(b *testing.B) {
+	values := [...]driver.Value{nil, int64(-42), true, false, 1.25, []byte{0, 1}, []byte{}, "hi"}
+	benchmarkBind(b, func(i int) driver.Value { return values[i%len(values)] })
+}
+
+func benchmarkBind(b *testing.B, value func(int) driver.Value) {
 	conn, err := (&SQLiteDriver{}).Open(":memory:")
 	if err != nil {
 		b.Fatal(err)
@@ -162,14 +178,8 @@ func benchmarkBind(b *testing.B, timestamps bool) {
 	}
 	defer stmt.Close()
 	args := make([]driver.NamedValue, width)
-	now := time.Unix(1700000000, 123456789).UTC()
 	for i := range args {
-		args[i] = driver.NamedValue{Ordinal: i + 1, Value: int64(i)}
-		if timestamps {
-			args[i].Value = now
-		} else if i%4 == 1 {
-			args[i].Value = "symbol\x00name"
-		}
+		args[i] = driver.NamedValue{Ordinal: i + 1, Value: value(i)}
 	}
 	s := stmt.(*SQLiteStmt)
 	b.ReportAllocs()
@@ -258,6 +268,95 @@ func TestQueryBindingOrdinals(t *testing.T) {
 		}
 		if err != nil || got[0] != "a" || got[1] != "b" || !reflect.DeepEqual(tc.args, before) {
 			t.Fatalf("%s: got %v, err=%v, args=%v", tc.query, got, err, tc.args)
+		}
+	}
+}
+
+func TestBindIntegerRuns(t *testing.T) {
+	conn, err := (&SQLiteDriver{}).Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	// Cross a full run, then interrupt the next one with a named argument,
+	// reversed ordinals, a NULL and a float.
+	stmt, err := conn.Prepare("SELECT ?,?,?,?,?,?,?,?, ?,?,@n,?,?,?, ?,?")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stmt.Close()
+	s := stmt.(*SQLiteStmt)
+	args := make([]driver.NamedValue, 16)
+	for i := range args {
+		args[i] = driver.NamedValue{Ordinal: i + 1, Value: int64(i)}
+	}
+	args[0].Value, args[1].Value = int64(-1<<63), int64(1<<63-1)
+	args[6].Value, args[8].Value = false, true
+	args[10].Name = "n"
+	args[11].Ordinal, args[12].Ordinal = 13, 12
+	args[13].Value, args[14].Value = nil, 1.25
+	want := []driver.Value{int64(-1 << 63), int64(1<<63 - 1), int64(2), int64(3), int64(4), int64(5), int64(0), int64(7), int64(1), int64(9), int64(10), int64(12), int64(11), nil, 1.25, int64(15)}
+	for _, v := range []int64{15, -23} {
+		args[15].Value, want[15] = v, v
+		rows, err := s.QueryContext(context.Background(), args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := make([]driver.Value, len(want))
+		err = rows.Next(got)
+		if closeErr := rows.Close(); closeErr != nil {
+			t.Fatal(closeErr)
+		}
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("got %v, err=%v, want %v", got, err, want)
+		}
+	}
+}
+
+func TestBindIntegerRunRangeErrorAndReuse(t *testing.T) {
+	conn, err := (&SQLiteDriver{}).Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	stmt, err := conn.Prepare("SELECT ?, ?")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stmt.Close()
+	s := stmt.(*SQLiteStmt)
+	args := []driver.NamedValue{{Ordinal: 1, Value: true}, {Ordinal: 2, Value: int64(-7)}, {Ordinal: 3, Value: false}}
+	if e, ok := s.bind(args).(Error); !ok || e.Code != ErrRange {
+		t.Fatalf("expected SQLITE_RANGE, got %#v", e)
+	}
+	if err := s.bind(args[:2]); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestBindTimeCustomLayout(t *testing.T) {
+	old := SQLiteTimestampFormats[0]
+	defer func() { SQLiteTimestampFormats[0] = old }()
+	db, err := sql.Open("sqlite3", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	stmt, err := db.Prepare("SELECT CAST(? AS BLOB), CAST(? AS BLOB)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stmt.Close()
+	now := time.Unix(1700000000, 123456789).UTC()
+	for _, layout := range []string{"", strings.Repeat("x", 40), strings.Repeat("x", 41) + "\x002006", old} {
+		SQLiteTimestampFormats[0] = layout
+		var a, b []byte
+		if err := stmt.QueryRow(now, now).Scan(&a, &b); err != nil {
+			t.Fatal(err)
+		}
+		want := now.Format(layout)
+		if a == nil || b == nil || string(a) != want || string(b) != want {
+			t.Fatalf("layout %q: got %q and %q, want %q", layout, a, b, want)
 		}
 	}
 }
