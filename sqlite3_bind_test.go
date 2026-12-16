@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestBindTextReuse(t *testing.T) {
@@ -141,6 +142,14 @@ func TestBindTextLimitRecovery(t *testing.T) {
 }
 
 func BenchmarkBindPositional(b *testing.B) {
+	benchmarkBind(b, false)
+}
+
+func BenchmarkBindBatchTime(b *testing.B) {
+	benchmarkBind(b, true)
+}
+
+func benchmarkBind(b *testing.B, timestamps bool) {
 	conn, err := (&SQLiteDriver{}).Open(":memory:")
 	if err != nil {
 		b.Fatal(err)
@@ -153,9 +162,12 @@ func BenchmarkBindPositional(b *testing.B) {
 	}
 	defer stmt.Close()
 	args := make([]driver.NamedValue, width)
+	now := time.Unix(1700000000, 123456789).UTC()
 	for i := range args {
 		args[i] = driver.NamedValue{Ordinal: i + 1, Value: int64(i)}
-		if i%4 == 1 {
+		if timestamps {
+			args[i].Value = now
+		} else if i%4 == 1 {
 			args[i].Value = "symbol\x00name"
 		}
 	}
@@ -165,6 +177,87 @@ func BenchmarkBindPositional(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		if err := s.bind(args); err != nil {
 			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkQueryPositional(b *testing.B) {
+	db, err := sql.Open("sqlite3", ":memory:")
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer db.Close()
+	const width = 512
+	query := "SELECT 1 WHERE 0 IN (?" + strings.Repeat(",?", width-1) + ")"
+	args := make([]interface{}, width)
+	for i := range args {
+		args[i] = int64(i)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		var got int
+		if err := db.QueryRow(query, args...).Scan(&got); err != nil || got != 1 {
+			b.Fatalf("query returned %d, err=%v", got, err)
+		}
+	}
+}
+
+func TestBindRepeatedTimes(t *testing.T) {
+	db, err := sql.Open("sqlite3", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	stmt, err := db.Prepare("SELECT ?, ?, ?, ?, ?, ?")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stmt.Close()
+	for _, now := range []time.Time{{}, time.Unix(1700000000, 123456789).UTC()} {
+		otherZone := now.In(time.FixedZone("offset", 5*3600+1800))
+		later := now.Add(time.Second)
+		var got [6]string
+		err := stmt.QueryRow(now, "gap", now, otherZone, later, now).Scan(&got[0], &got[1], &got[2], &got[3], &got[4], &got[5])
+		if err != nil {
+			t.Fatal(err)
+		}
+		format := SQLiteTimestampFormats[0]
+		text := now.Format(format)
+		want := [6]string{text, "gap", text, otherZone.Format(format), later.Format(format), text}
+		if got != want {
+			t.Fatalf("bound times %q, want %q", got, want)
+		}
+	}
+}
+
+func TestQueryBindingOrdinals(t *testing.T) {
+	conn, err := (&SQLiteDriver{}).Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	for _, tc := range []struct {
+		query string
+		args  []driver.NamedValue
+	}{
+		{"SELECT ?2, ?1", []driver.NamedValue{{Ordinal: 1, Value: "b"}, {Ordinal: 2, Value: "a"}}},
+		{"SELECT ?, ?", []driver.NamedValue{{Ordinal: 7, Value: "a"}, {Ordinal: 3, Value: "b"}}},
+		{"SELECT ?; SELECT ?2, ?1", []driver.NamedValue{{Ordinal: 1, Value: "skip"}, {Ordinal: 2, Value: "b"}, {Ordinal: 3, Value: "a"}}},
+		{"SELECT 1; SELECT @x, ?", []driver.NamedValue{{Name: "x", Ordinal: 1, Value: "a"}, {Ordinal: 2, Value: "b"}}},
+	} {
+		before := append([]driver.NamedValue(nil), tc.args...)
+		rows, err := conn.(*SQLiteConn).QueryContext(context.Background(), tc.query, tc.args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := make([]driver.Value, 2)
+		err = rows.Next(got)
+		if closeErr := rows.Close(); closeErr != nil {
+			t.Fatal(closeErr)
+		}
+		if err != nil || got[0] != "a" || got[1] != "b" || !reflect.DeepEqual(tc.args, before) {
+			t.Fatalf("%s: got %v, err=%v, args=%v", tc.query, got, err, tc.args)
 		}
 	}
 }

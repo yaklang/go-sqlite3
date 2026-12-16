@@ -873,8 +873,35 @@ func positionalArgs(args []driver.NamedValue) bool {
 	return true
 }
 
+// statementArgs returns bindings for one statement without changing the
+// caller's arguments. A positional prefix already has the right ordinals.
+// Later statements only need space for their own parameters.
+func statementArgs(args []driver.NamedValue, start, count int, positional bool) []driver.NamedValue {
+	if count == 0 {
+		return nil
+	}
+	if positional && start == 0 {
+		return args[:count]
+	}
+	local := make([]driver.NamedValue, count)
+	copy(local, args[start:start+count])
+	if !positional {
+		// Preserve the driver's existing named-parameter binding order.
+		for i := range args {
+			if (i < start || i >= count) && args[i].Name != "" {
+				local = append(local, args[i])
+			}
+		}
+	}
+	for i := range local {
+		local[i].Ordinal = i + 1
+	}
+	return local
+}
+
 func (c *SQLiteConn) exec(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
 	start := 0
+	positional := positionalArgs(args)
 	for {
 		s, err := c.prepare(ctx, query)
 		if err != nil {
@@ -882,28 +909,12 @@ func (c *SQLiteConn) exec(ctx context.Context, query string, args []driver.Named
 		}
 		var res driver.Result
 		if s.(*SQLiteStmt).s != nil {
-			var stmtArgs []driver.NamedValue
 			na := s.NumInput()
 			if len(args)-start < na {
 				s.Close()
 				return nil, fmt.Errorf("not enough args to execute query: want %d got %d", na, len(args))
 			}
-			if na == len(args) && positionalArgs(args) {
-				stmtArgs = args
-			} else if na > 0 {
-				// Multi-statement and named calls may require extra bindings
-				// and statement-local ordinals. Do not modify the caller's slice.
-				stmtArgs = make([]driver.NamedValue, 0, len(args))
-				stmtArgs = append(stmtArgs, args[start:start+na]...)
-				for i := range args {
-					if (i < start || i >= na) && args[i].Name != "" {
-						stmtArgs = append(stmtArgs, args[i])
-					}
-				}
-				for i := range stmtArgs {
-					stmtArgs[i].Ordinal = i + 1
-				}
-			}
+			stmtArgs := statementArgs(args, start, na, positional)
 			res, err = s.(*SQLiteStmt).exec(ctx, stmtArgs)
 			if err != nil && err != driver.ErrSkip {
 				s.Close()
@@ -938,8 +949,8 @@ func (c *SQLiteConn) Query(query string, args []driver.Value) (driver.Rows, erro
 
 func (c *SQLiteConn) query(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
 	start := 0
+	positional := positionalArgs(args)
 	for {
-		stmtArgs := make([]driver.NamedValue, 0, len(args))
 		s, err := c.prepare(ctx, query)
 		if err != nil {
 			return nil, err
@@ -950,18 +961,7 @@ func (c *SQLiteConn) query(ctx context.Context, query string, args []driver.Name
 			s.Close()
 			return nil, fmt.Errorf("not enough args to execute query: want %d got %d", na, len(args)-start)
 		}
-		// consume the number of arguments used in the current
-		// statement and append all named arguments not contained
-		// therein
-		stmtArgs = append(stmtArgs, args[start:start+na]...)
-		for i := range args {
-			if (i < start || i >= na) && args[i].Name != "" {
-				stmtArgs = append(stmtArgs, args[i])
-			}
-		}
-		for i := range stmtArgs {
-			stmtArgs[i].Ordinal = i + 1
-		}
+		stmtArgs := statementArgs(args, start, na, positional)
 		rows, err := s.(*SQLiteStmt).query(ctx, stmtArgs)
 		if err != nil && err != driver.ErrSkip {
 			s.Close()
@@ -1987,6 +1987,12 @@ func (s *SQLiteStmt) bind(args []driver.NamedValue) error {
 		return s.c.lastError()
 	}
 
+	// Batch inserts often repeat the same CreatedAt and UpdatedAt value.
+	// Keep only the last format result, and only for this bind call.
+	var lastTime time.Time
+	var timeText string
+	var haveTime bool
+
 	// Resolve names one argument at a time. Positional parameters already
 	// carry their bind index and need no per-statement index table.
 	for _, arg := range args {
@@ -2032,7 +2038,11 @@ func (s *SQLiteStmt) bind(args []driver.NamedValue) error {
 					rv = C._sqlite3_bind_blob(s.s, n, unsafe.Pointer(&v[0]), C.int(ln))
 				}
 			case time.Time:
-				if err := s.bindText(n, v.Format(SQLiteTimestampFormats[0])); err != nil {
+				// Equal instants in different time zones can format differently.
+				if !haveTime || v != lastTime {
+					lastTime, timeText, haveTime = v, v.Format(SQLiteTimestampFormats[0]), true
+				}
+				if err := s.bindText(n, timeText); err != nil {
 					return err
 				}
 				continue
