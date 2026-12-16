@@ -69,8 +69,12 @@ _sqlite3_open_v2(const char *filename, sqlite3 **ppDb, int flags, const char *zV
 }
 
 static int
-_sqlite3_bind_text(sqlite3_stmt *stmt, int n, char *p, int np) {
-  return sqlite3_bind_text(stmt, n, p, np, SQLITE_TRANSIENT);
+_sqlite3_bind_text(sqlite3_stmt *stmt, int n, _GoString_ text) {
+  // SQLite takes its own copy before this cgo call returns. A null data
+  // pointer would bind SQL NULL instead of an empty string.
+  size_t len = _GoStringLen(text);
+  const char *p = len ? _GoStringPtr(text) : "";
+  return sqlite3_bind_text(stmt, n, p, (int)len, SQLITE_TRANSIENT);
 }
 
 static int
@@ -210,6 +214,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/url"
 	"reflect"
 	"runtime"
@@ -857,6 +862,17 @@ func (c *SQLiteConn) Exec(query string, args []driver.Value) (driver.Result, err
 	return c.exec(context.Background(), query, list)
 }
 
+// database/sql supplies a consecutive, one-based ordinal for each positional
+// argument. This slice can go straight to bind without copying or renumbering.
+func positionalArgs(args []driver.NamedValue) bool {
+	for i := range args {
+		if args[i].Name != "" || args[i].Ordinal != i+1 {
+			return false
+		}
+	}
+	return true
+}
+
 func (c *SQLiteConn) exec(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
 	start := 0
 	for {
@@ -866,16 +882,18 @@ func (c *SQLiteConn) exec(ctx context.Context, query string, args []driver.Named
 		}
 		var res driver.Result
 		if s.(*SQLiteStmt).s != nil {
-			stmtArgs := make([]driver.NamedValue, 0, len(args))
+			var stmtArgs []driver.NamedValue
 			na := s.NumInput()
 			if len(args)-start < na {
 				s.Close()
 				return nil, fmt.Errorf("not enough args to execute query: want %d got %d", na, len(args))
 			}
-			// consume the number of arguments used in the current
-			// statement and append all named arguments not
-			// contained therein
-			if len(args[start:start+na]) > 0 {
+			if na == len(args) && positionalArgs(args) {
+				stmtArgs = args
+			} else if na > 0 {
+				// Multi-statement and named calls may require extra bindings
+				// and statement-local ordinals. Do not modify the caller's slice.
+				stmtArgs = make([]driver.NamedValue, 0, len(args))
 				stmtArgs = append(stmtArgs, args[start:start+na]...)
 				for i := range args {
 					if (i < start || i >= na) && args[i].Name != "" {
@@ -1952,42 +1970,47 @@ func (s *SQLiteStmt) NumInput() int {
 
 var placeHolder = []byte{0}
 
+func (s *SQLiteStmt) bindText(n C.int, text string) error {
+	// A negative sqlite3_bind_text length would scan for a trailing NUL.
+	if len(text) > math.MaxInt32 {
+		return Error{Code: ErrTooBig, ExtendedCode: ErrTooBig.Extend(0)}
+	}
+	if C._sqlite3_bind_text(s.s, n, text) != C.SQLITE_OK {
+		return s.c.lastError()
+	}
+	return nil
+}
+
 func (s *SQLiteStmt) bind(args []driver.NamedValue) error {
 	rv := C.sqlite3_reset(s.s)
 	if rv != C.SQLITE_ROW && rv != C.SQLITE_OK && rv != C.SQLITE_DONE {
 		return s.c.lastError()
 	}
 
-	bindIndices := make([][3]int, len(args))
-	prefixes := []string{":", "@", "$"}
-	for i, v := range args {
-		bindIndices[i][0] = args[i].Ordinal
-		if v.Name != "" {
-			for j := range prefixes {
-				cname := C.CString(prefixes[j] + v.Name)
-				bindIndices[i][j] = int(C.sqlite3_bind_parameter_index(s.s, cname))
+	// Resolve names one argument at a time. Positional parameters already
+	// carry their bind index and need no per-statement index table.
+	for _, arg := range args {
+		indices := [3]int{arg.Ordinal}
+		if arg.Name != "" {
+			for j, prefix := range [...]string{":", "@", "$"} {
+				cname := C.CString(prefix + arg.Name)
+				indices[j] = int(C.sqlite3_bind_parameter_index(s.s, cname))
 				C.free(unsafe.Pointer(cname))
 			}
-			args[i].Ordinal = bindIndices[i][0]
 		}
-	}
-
-	for i, arg := range args {
-		for j := range bindIndices[i] {
-			if bindIndices[i][j] == 0 {
+		for _, index := range indices {
+			if index == 0 {
 				continue
 			}
-			n := C.int(bindIndices[i][j])
+			n := C.int(index)
 			switch v := arg.Value.(type) {
 			case nil:
 				rv = C.sqlite3_bind_null(s.s, n)
 			case string:
-				if len(v) == 0 {
-					rv = C._sqlite3_bind_text(s.s, n, (*C.char)(unsafe.Pointer(&placeHolder[0])), C.int(0))
-				} else {
-					b := []byte(v)
-					rv = C._sqlite3_bind_text(s.s, n, (*C.char)(unsafe.Pointer(&b[0])), C.int(len(b)))
+				if err := s.bindText(n, v); err != nil {
+					return err
 				}
+				continue
 			case int64:
 				rv = C.sqlite3_bind_int64(s.s, n, C.sqlite3_int64(v))
 			case bool:
@@ -2009,8 +2032,10 @@ func (s *SQLiteStmt) bind(args []driver.NamedValue) error {
 					rv = C._sqlite3_bind_blob(s.s, n, unsafe.Pointer(&v[0]), C.int(ln))
 				}
 			case time.Time:
-				b := []byte(v.Format(SQLiteTimestampFormats[0]))
-				rv = C._sqlite3_bind_text(s.s, n, (*C.char)(unsafe.Pointer(&b[0])), C.int(len(b)))
+				if err := s.bindText(n, v.Format(SQLiteTimestampFormats[0])); err != nil {
+					return err
+				}
+				continue
 			}
 			if rv != C.SQLITE_OK {
 				return s.c.lastError()
