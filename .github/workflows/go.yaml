@@ -1,6 +1,14 @@
 name: Go
 
-on: [push, pull_request, workflow_dispatch]
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      basic_only:
+        description: Run only the minimum Go version checks
+        type: boolean
+        default: false
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -8,7 +16,30 @@ concurrency:
 
 jobs:
 
+  basic:
+    name: Go 1.19 and binding tests
+    if: github.event_name != 'push'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: '1.19.13'
+          cache: false
+      - name: Run package tests with bundled SQLite
+        run: go test -mod=readonly -count=1 -timeout=3m .
+      - name: Check bindings with system SQLite and the race detector
+        run: go test -mod=readonly -race -tags libsqlite3 -count=1 -timeout=2m -run '^Test(Bind|ExecBinding|QueryBinding|Timestamp|Timezone)' .
+      - name: Measure binding and query allocations
+        run: go test -mod=readonly -run '^$' -bench '^Benchmark(Bind|QueryPositional)' -benchmem -benchtime=100x .
+
   test:
+    if: github.event_name != 'workflow_dispatch' || !inputs.basic_only
     name: Test
     runs-on: ${{ matrix.os }}
     defaults:
@@ -60,6 +91,7 @@ jobs:
           file: coverage.txt
 
   test-windows:
+    if: github.event_name != 'workflow_dispatch' || !inputs.basic_only
     name: Test for Windows
     runs-on: windows-latest
     defaults:
