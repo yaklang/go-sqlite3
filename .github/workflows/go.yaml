@@ -1,6 +1,17 @@
 name: Go
 
-on: [push, pull_request, workflow_dispatch]
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      basic_only:
+        description: Run only the minimum Go version checks
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -8,7 +19,28 @@ concurrency:
 
 jobs:
 
+  basic:
+    name: Go 1.19 and binding tests
+    if: github.event_name != 'push'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: '1.19.13'
+          cache: false
+      - name: Run package tests with bundled SQLite
+        run: go test -mod=readonly -count=1 -timeout=3m .
+      - name: Check bindings with system SQLite and the race detector
+        run: go test -mod=readonly -race -tags libsqlite3 -count=1 -timeout=2m -run '^Test(Bind|ExecBinding|QueryBinding|Timestamp|Timezone)' .
+      - name: Measure binding and query allocations
+        run: go test -mod=readonly -run '^$' -bench '^Benchmark(Bind|QueryPositional)' -benchmem -benchtime=100x .
+
   test:
+    if: github.event_name != 'workflow_dispatch' || !inputs.basic_only
     name: Test
     runs-on: ${{ matrix.os }}
     defaults:
@@ -27,9 +59,10 @@ jobs:
       - if: startsWith(matrix.os, 'macos')
         run: brew update
 
-      - uses: actions/setup-go@v2
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version: ${{ matrix.go }}
+          cache: false
 
       - name: Get Build Tools
         run: |
@@ -39,7 +72,9 @@ jobs:
         run: |
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
 
-      - uses: actions/checkout@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: 'Tags: default'
         run: go-acc . -- -race -v -tags ""
@@ -54,12 +89,15 @@ jobs:
         run: go-acc . -- -race -v -tags "sqlite_vacuum_full"
 
       - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v1
+        if: hashFiles('coverage.txt') != ''
+        uses: codecov/codecov-action@0fb7174895f61a3b6b78fc075e0cd60383518dac # v5
         with:
           env_vars: OS,GO
-          file: coverage.txt
+          files: coverage.txt
+          disable_search: true
 
   test-windows:
+    if: github.event_name != 'workflow_dispatch' || !inputs.basic_only
     name: Test for Windows
     runs-on: windows-latest
     defaults:
@@ -81,16 +119,19 @@ jobs:
           msystem: MINGW64
           path-type: inherit
 
-      - uses: actions/setup-go@v2
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version: ${{ matrix.go }}
+          cache: false
 
       - name: Add $GOPATH/bin to $PATH
         run: |
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
         shell: msys2 {0}
 
-      - uses: actions/checkout@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: 'Tags: default'
         run: go build -race -v -tags ""
@@ -111,9 +152,11 @@ jobs:
         shell: msys2 {0}
 
       - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v2
+        if: hashFiles('coverage.txt') != ''
+        uses: codecov/codecov-action@0fb7174895f61a3b6b78fc075e0cd60383518dac # v5
         with:
           env_vars: OS,GO
-          file: coverage.txt
+          files: coverage.txt
+          disable_search: true
 
 # based on: github.com/koron-go/_skeleton/.github/workflows/go.yml
